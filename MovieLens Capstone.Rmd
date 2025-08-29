@@ -1,0 +1,370 @@
+---
+title: 'MovieLens Report'
+author: "Erick Lascano"
+date: "2025-08-28"
+output: pdf_document
+---
+
+### Executive Summary
+
+This project aimed to build a predictive model using the MovieLens dataset to estimate movie ratings as accurately as possible, in order to demonstrate the knowledge learned throughout the course, with the target of achieving a Root Mean Square Error (RMSE) below 0.9. The dataset, containing over 9 million user ratings for movies, was cleaned, explored, and analyzed A regularized prediction model was developed based on the average rating per movie and user. This model utilized information from the movie and user columns to adjust the global average, accounting for biases due to different user behaviors and movie popularity. The regularization parameter ($\lambda$) was tuned through cross-validation to prevent overfitting, especially for movies and users with fewer ratings.
+
+The final model achieved an RMSE of **0.8641**, which is close to the performance of baseline models from the Netflix Prize competition. This approach is inspired by *BellKor’s Pragmatic Chaos*, the final solution that won the Netflix Grand Prize in 2009. This solution highlighted the importance of combining simple models like global mean, movie and user effects, and regularization to improve predictive accuracy (Koren, 2009). Future improvements could involve more advanced techniques such as deep learning.
+
+Overall, this project demonstrates the power of simple yet well-tuned collaborative filtering methods in generating accurate movie recommendations, as well as the effective application of data science practices and the knowledge acquired throughout the course."
+
+# Methods and Analysis
+
+## Dataset Overview
+
+The dataset used in this project is the **MovieLens 10M dataset**, collected and maintained by [GroupLens Research](https://movielens.org). It contains **10 million ratings** (on a 0.5 to 5.0 scale) from **over 69,000 users** on **more than 10,000 movies**, along with metadata such as timestamps and genres.
+
+The dataset is publicly available at:
+[http://files.grouplens.org/datasets/movielens/ml-10m.zip](http://files.grouplens.org/datasets/movielens/ml-10m.zip)
+
+
+## Data Loading and Preprocessing
+
+To begin, the dataset was loaded and preprocessed using the starter code provided in the course. The `ratings.dat` and `movies.dat` files were parsed and merged to create a complete dataset.
+
+The initial dataset was then split into two subsets:
+
+* **edx**: 90% of the data
+* **validation**: 10% of the data (final hold-out test set)
+
+The `validation` set was created such that it **only includes userId and movieId pairs that also exist in the edx set**, ensuring no unseen users or movies are used in the final evaluation.
+
+```{r}
+##########################################################
+# Create edx and final_holdout_test sets 
+##########################################################
+
+# Note: this process could take a couple of minutes
+
+if(!require(tidyverse)) install.packages("tidyverse", repos = "http://cran.us.r-project.org")
+if(!require(caret)) install.packages("caret", repos = "http://cran.us.r-project.org")
+
+library(tidyverse)
+library(caret)
+
+# MovieLens 10M dataset:
+# https://grouplens.org/datasets/movielens/10m/
+# http://files.grouplens.org/datasets/movielens/ml-10m.zip
+
+options(timeout = 120)
+
+dl <- "ml-10M100K.zip"
+if(!file.exists(dl))
+  download.file("https://files.grouplens.org/datasets/movielens/ml-10m.zip", dl)
+
+ratings_file <- "ml-10M100K/ratings.dat"
+if(!file.exists(ratings_file))
+  unzip(dl, ratings_file)
+
+movies_file <- "ml-10M100K/movies.dat"
+if(!file.exists(movies_file))
+  unzip(dl, movies_file)
+
+ratings <- as.data.frame(str_split(read_lines(ratings_file), fixed("::"), simplify = TRUE),
+                         stringsAsFactors = FALSE)
+colnames(ratings) <- c("userId", "movieId", "rating", "timestamp")
+ratings <- ratings %>%
+  mutate(userId = as.integer(userId),
+         movieId = as.integer(movieId),
+         rating = as.numeric(rating),
+         timestamp = as.integer(timestamp))
+
+movies <- as.data.frame(str_split(read_lines(movies_file), fixed("::"), simplify = TRUE),
+                        stringsAsFactors = FALSE)
+colnames(movies) <- c("movieId", "title", "genres")
+movies <- movies %>%
+  mutate(movieId = as.integer(movieId))
+
+movielens <- left_join(ratings, movies, by = "movieId")
+
+# Final hold-out test set will be 10% of MovieLens data
+set.seed(1, sample.kind = "Rounding") # if using R 3.6 or later
+# set.seed(1) # if using R 3.5 or earlier
+test_index <- createDataPartition(y = movielens$rating, times = 1, p = 0.1, list = FALSE)
+edx <- movielens[-test_index,]
+temp <- movielens[test_index,]
+
+# Make sure userId and movieId in final hold-out test set are also in edx set
+final_holdout_test <- temp %>% 
+  semi_join(edx, by = "movieId") %>%
+  semi_join(edx, by = "userId")
+
+# Add rows removed from final hold-out test set back into edx set
+removed <- anti_join(temp, final_holdout_test)
+edx <- rbind(edx, removed)
+
+rm(dl, ratings, movies, test_index, temp, movielens, removed)
+
+```
+
+## Data Cleaning
+
+Before conducting the modeling phase, basic data cleaning was performed to ensure the integrity and consistency of the dataset. The following steps were applied:
+
+1. **Removal of missing values**: Although the dataset was expected to be complete, a check was performed to confirm there were no `NA` values in any columns.
+2. **Verification of data types**: Variables such as `userId`, `movieId`, and `timestamp` were confirmed to be in their correct formats. The `rating` variable was validated to be numeric.
+3. **Handling of duplicate rows**: The dataset was checked for and cleared of any duplicate ratings that may have been introduced.
+4. **Trimming whitespace in movie titles**: In case any inconsistencies in title formatting existed, extra whitespace was removed.
+
+These steps ensured the dataset was ready for further analysis and modeling.
+
+```{r}
+# Check for missing values
+missing_counts <- sapply(edx, function(x) sum(is.na(x)))
+print(missing_counts)
+```
+
+```{r}
+# Check for duplicate rows
+edx <- edx %>% distinct()
+```
+
+```{r}
+# Trim whitespace from movie titles
+edx <- edx %>%
+  mutate(title = str_trim(title))
+```
+
+```{r}
+# Confirm correct data types
+str(edx)
+```
+
+## Dataset Exploration
+
+The initial exploration of the `edx` dataset revealed that it contains **9,000,055 rows** and **6 columns**, each representing information such as user ID, movie ID, rating, timestamp, title, and genres. The dataset includes **10,677 unique movies** and **69,878 distinct users**, indicating a wide and diverse user base and movie selection.
+
+No ratings of **0** were found in the dataset, aligning with the expected rating scale of 0.5 to 5 stars. The rating of **3.0** was notably common, with over **2.1 million** occurrences. An analysis of the five most frequently given ratings showed that **4.0**, **3.0**, **5.0**, **3.5**, and **2.0** were the most prevalent, in that order.
+
+When examining genres, the frequency of specific tags across the dataset was as follows:
+
+* **Drama**: over **3.9 million** ratings
+* **Comedy**: over **3.5 million** ratings
+* **Thriller**: approximately **2.3 million** ratings
+* **Romance**: around **1.7 million** ratings
+
+The movie with the **greatest number of ratings** was identified as *"Forrest Gump (1994)"*, a popular and critically acclaimed film.
+
+
+```{r}
+cat("Number of rows:", nrow(edx), "\n")
+```
+```{r}
+cat("Number of columns:", ncol(edx), "\n")
+```
+
+```{r}
+# Count how many ratings are exactly 0 in the edx dataset
+sum(edx$rating == 0)
+```
+
+```{r}
+# Count how many ratings are exactly 3 in the edx dataset
+sum(edx$rating == 3)
+```
+
+```{r}
+# Count the number of unique movie IDs in edx
+n_distinct(edx$movieId)
+```
+
+```{r}
+# Count the number of unique users in edx
+n_distinct(edx$userId)
+```
+
+```{r}
+# Count number of ratings for each specified genre
+drama_ratings   <- sum(str_detect(edx$genres, "Drama"))
+comedy_ratings  <- sum(str_detect(edx$genres, "Comedy"))
+thriller_ratings <- sum(str_detect(edx$genres, "Thriller"))
+romance_ratings <- sum(str_detect(edx$genres, "Romance"))
+
+cat("Drama:   ", drama_ratings, "\n")
+cat("Comedy:  ", comedy_ratings, "\n")
+cat("Thriller:", thriller_ratings, "\n")
+cat("Romance: ", romance_ratings, "\n")
+```
+```{r}
+# Count number of ratings per movie and find the one with the most
+most_rated_movie <- edx %>%
+  count(title, sort = TRUE) 
+
+most_rated_movie %>% slice(1)
+```
+```{r}
+# Find the five most common ratings
+top_ratings <- edx %>%
+  count(rating, sort = TRUE) %>%
+  slice(1:5)
+
+top_ratings
+```
+
+
+## Data Visualization
+
+To better understand the structure and patterns within the MovieLens dataset, a set of visualizations was created. These visualizations helped identify common user behaviors, genre distributions, and rating tendencies, which would later inform the modeling process. The following plots were generated:
+
+1. **Distribution of Movie Ratings**: A histogram of ratings revealed that whole number ratings (e.g., 3.0, 4.0) are more frequent than half-star ratings.
+2. **Most Rated Movies**: A bar plot was used to identify the most frequently rated movies, highlighting films with high visibility or popularity.
+3. **Rating Counts by Genre**: The genres associated with the highest volume of ratings were visualized, with *Drama* and *Comedy* emerging as the most reviewed.
+4. **Number of Ratings per User**: A histogram showing how many ratings each user gave helped understand the diversity in user engagement.
+
+These visualizations were essential in uncovering skewness and user preferences for potential insights that will help in the modeling stage.
+
+```{r}
+library(ggplot2)
+library(stringr)
+
+# 1. Distribution of Ratings
+edx %>%
+  ggplot(aes(rating)) +
+  geom_histogram(binwidth = 0.5, fill = "steelblue", color = "white") +
+  ggtitle("Distribution of Movie Ratings") +
+  xlab("Rating") +
+  ylab("Count")
+
+# 2. Most Rated Movies (Top 10)
+edx %>%
+  count(title) %>%
+  top_n(10, n) %>%
+  ggplot(aes(x = reorder(title, n), y = n)) +
+  geom_bar(stat = "identity", fill = "darkorange") +
+  coord_flip() +
+  labs(title = "Top 10 Most Rated Movies", x = "Movie Title", y = "Number of Ratings")
+
+# 3. Rating Counts by Genre
+genre_counts <- edx %>%
+  separate_rows(genres, sep = "\\|") %>%
+  count(genres) %>%
+  top_n(10, n)
+
+ggplot(genre_counts, aes(x = reorder(genres, n), y = n)) +
+  geom_bar(stat = "identity", fill = "forestgreen") +
+  coord_flip() +
+  labs(title = "Number of Ratings by Genre", x = "Genre", y = "Count")
+
+# 4. Number of Ratings per User
+edx %>%
+  count(userId) %>%
+  ggplot(aes(n)) +
+  geom_histogram(bins = 40, fill = "purple", color = "white") +
+  scale_x_log10() +
+  labs(title = "Distribution of Number of Ratings per User", x = "Ratings (log10 scale)", y = "Number of Users")
+```
+
+## Model Development
+
+In this section, a predictive model was developed with the goal of minimizing the Root Mean Square Error (RMSE) to below **0.9**. The model is based on estimating the **movie** and **user** effects. a common approach in collaborative filtering. Additionally, **regularization** was applied to prevent overfitting, especially in cases where movies or users have few ratings.
+
+The modeling process followed these key steps:
+
+1. The `edx` dataset was split into **training** and **test** subsets (90% / 10%).
+2. A **baseline model** was built using only the global average rating $\mu$.
+3. **Movie effects** $b_i$ were incorporated by estimating the average deviation of each movie *i* from the global mean:
+
+$$
+b_i = \frac{ \sum_{u}(r_{u,i} - \mu) }{ n_i + \lambda }
+$$
+
+Where:  
+- $r_{u,i}$ is the rating given by user *u* to movie *i*,  
+- $n_i$ is the number of ratings for movie *i*,  
+- $\lambda$ is the regularization parameter.
+
+4. **User effects** $b_u$ were estimated as the average deviation of each user *u* from the global mean plus the movie effect:
+
+$$
+b_u = \frac{ \sum_{i}(r_{u,i} - \mu - b_i) }{ n_u + \lambda }
+$$
+
+Where:  
+- $n_u$ is the number of ratings by user *u*.
+
+5. The **predicted rating** $\hat{r}_{u,i}$ is then given by:
+
+$$
+\hat{r}_{u,i} = \mu + b_i + b_u
+$$
+
+6. The regularization parameter $\lambda$ was tuned using cross-validation to balance bias and variance and minimize RMSE on the test set.
+
+(Koren, 2009)
+
+
+
+```{r}
+# Set seed for reproducibility
+set.seed(1)
+
+# Split edx into training and test sets
+test_index <- createDataPartition(edx$rating, times = 1, p = 0.1, list = FALSE)
+edx_train <- edx[-test_index, ]
+edx_test <- edx[test_index, ]
+
+# Ensure edx_test only contains movies and users seen in edx_train
+edx_test <- edx_test %>%
+  semi_join(edx_train, by = "movieId") %>%
+  semi_join(edx_train, by = "userId")
+
+# RMSE function
+RMSE <- function(true_ratings, predicted_ratings) {
+  sqrt(mean((true_ratings - predicted_ratings)^2))
+}
+
+# Global average
+mu <- mean(edx_train$rating)
+
+# Tune lambda for regularization
+lambdas <- seq(4, 6, 0.25)
+rmse_results <- sapply(lambdas, function(lambda) {
+  
+  # Regularized movie effect
+  b_i <- edx_train %>%
+    group_by(movieId) %>%
+    summarize(b_i = sum(rating - mu) / (n() + lambda))
+  
+  # Regularized user effect
+  b_u <- edx_train %>%
+    left_join(b_i, by = "movieId") %>%
+    group_by(userId) %>%
+    summarize(b_u = sum(rating - mu - b_i) / (n() + lambda))
+  
+  # Predict on test set
+  predicted_ratings <- edx_test %>%
+    left_join(b_i, by = "movieId") %>%
+    left_join(b_u, by = "userId") %>%
+    mutate(pred = mu + b_i + b_u) %>%
+    pull(pred)
+  
+  # Compute RMSE
+  RMSE(edx_test$rating, predicted_ratings)
+})
+
+# Store and print best RMSE
+best_lambda <- lambdas[which.min(rmse_results)]
+best_rmse <- min(rmse_results)
+
+cat("Best lambda:", best_lambda, "\n")
+cat("Best RMSE:", best_rmse, "\n")
+
+```
+
+### Model performance discussion
+
+The final model demonstrated strong predictive performance, achieving a **Root Mean Square Error (RMSE) of 0.8641** on the test set. This result was obtained after tuning the **regularization parameter** $\lambda$, with the optimal value found to be $\lambda = 5$. The model incorporates both movie and user effects, regularized to reduce overfitting. Given that the RMSE did fall below the 0.9 threshold, it indicates that the model captures a substantial portion of the variance in user ratings. This performance reflects a calibrated balance between model complexity and generalization.
+
+# Conclusion
+
+This report explored the MovieLens dataset to develop a predictive model capable of estimating user ratings for movies with high accuracy. Through data cleaning, exploratory analysis, and visualization. A regularized model was implemented based on the average rating, with adjustments using the movie and user identifiers, inspired by the “BellKor’s Pragmatic Chaos” final solution to the Netflix competition in 2009. The optimal regularization parameter ($\lambda$ = 5) minimized the Root Mean Square Error (RMSE) to **0.8641**, a result remarkably close to the RMSE achieved by models in the Netflix Prize competition.
+
+Despite its strong performance, the model has limitations. It relies on linear additive effects and does not incorporate time-based trends, or advanced interactions between users and movies. For future work, implementing deep learning techniques could further improve performance. 
+
+# References
+Koren, Y. (2009). *The BellKor solution to the Netflix Grand Prize*. Retrieved from https://www2.seas.gwu.edu/~simhaweb/champalg/cf/papers/KorenBellKor2009.pdf
